@@ -36,9 +36,13 @@ modprobedir ??= "${@bb.utils.contains('DISTRO_FEATURES', 'systemd', '${nonarch_b
 KERNEL_SPLIT_MODULES ?= "1"
 PACKAGESPLITFUNCS =+ "split_kernel_module_packages"
 # Order matters:
-# 1. Strip the modules
-# 2. Re-sign the modules (if enabled)
-# 3. Split the packages
+# 1. Decompress the modules (if the kernel compressed them)
+# 2. Strip the modules
+# 3. Re-sign the modules (if enabled)
+# 4. Compress the modules again (if they were compressed)
+# 5. Split the packages
+PACKAGE_PREPROCESS_FUNCS += "pre_strip_kernel_modules_decompress"
+PACKAGESPLITFUNCS =+ "post_strip_kernel_modules_compress"
 PACKAGESPLITFUNCS =+ "post_strip_kernel_modules_signing"
 
 KERNEL_MODULES_META_PACKAGE ?= "${@ d.getVar("KERNEL_PACKAGE_NAME") or "kernel" }-modules"
@@ -49,31 +53,46 @@ KERNEL_MODULE_PROVIDE_VIRTUAL ?= "1"
 
 MODULES_MODULE_SYMVERS_LOCATION ?= ""
 
+# A compressed module is not an ELF file and package stripping skips it.
+pre_strip_kernel_modules_decompress(){
+    find ${PKGD} -type f -name '*.ko.gz' -exec gzip -d -f {} +
+    find ${PKGD} -type f -name '*.ko.xz' -exec xz -d -f {} +
+    find ${PKGD} -type f -name '*.ko.zst' -exec zstd -d --rm -f -q {} +
+}
+
 # This function supports both in-tree and out-of-tree modules.
 post_strip_kernel_modules_signing(){
     # Read .config values to determine if module auto-signing is enabled
     is_modules="$(${STAGING_KERNEL_DIR}/scripts/config --file ${KBUILD_OUTPUT}/.config --state MODULES)"
     is_module_sig="$(${STAGING_KERNEL_DIR}/scripts/config --file ${KBUILD_OUTPUT}/.config --state MODULE_SIG)"
     is_module_sig_all="$(${STAGING_KERNEL_DIR}/scripts/config --file ${KBUILD_OUTPUT}/.config --state MODULE_SIG_ALL)"
-    is_module_compress_all="$(${STAGING_KERNEL_DIR}/scripts/config --file ${KBUILD_OUTPUT}/.config --state MODULE_COMPRESS_ALL)"
 
-    # Compressed modules are not ELF files, so package stripping leaves them
-    # untouched and the signature made during modules_install is still valid.
-    # Re-signing them is not only unnecessary but fails: with
-    # CONFIG_MODULE_COMPRESS_ALL the install targets carry the compression
-    # suffix, and the uncompressed module their rule depends on does not
-    # exist below ${PKGD}.
-    if [ "$is_modules" = "y" ] && [ "$is_module_sig" = "y" ] && [ "$is_module_sig_all" = "y" ] && [ "$is_module_compress_all" != "y" ]; then
+    if [ "$is_modules" = "y" ] && [ "$is_module_sig" = "y" ] && [ "$is_module_sig_all" = "y" ]; then
         # Sign modules under ${PKGD}, with M= if out-of-tree module.
         # Out-of-tree module Makefiles invoke the kernel Makefile by appending M= (the module directory) to MAKEFLAGS.
         # However, they usually do not provide a modules_sign target. Therefore, the kernel modules_sign target has to
         # be invoked manually after retrieving M= variable from package source code Makefile.
+        # modules_sign compresses each module it signs when the kernel
+        # compresses its modules. Clear the options so that it only signs.
         oe_runmake \
             -C ${KBUILD_OUTPUT}  \
             MODLIB=${PKGD}${KERNEL_MODULE_INSTALL_PREFIX} \
+            CONFIG_MODULE_COMPRESS_GZIP= CONFIG_MODULE_COMPRESS_XZ= CONFIG_MODULE_COMPRESS_ZSTD= \
             ${@'M=${B}/${MODULES_MODULE_SYMVERS_LOCATION}' if not "virtual/kernel" in d.getVar('PROVIDES') else ''} \
             modules_sign
     fi
+}
+
+# Use the format of the modules in ${D} and the options of
+# scripts/Makefile.modinst.
+post_strip_kernel_modules_compress(){
+    case "$(find ${D} -type f -regex '.*\.ko\.\(gz\|xz\|zst\)' -print -quit)" in
+        *.gz)  compress="gzip -n -f" ;;
+        *.xz)  compress="xz --check=crc32 --lzma2=dict=1MiB -f" ;;
+        *.zst) compress="zstd --rm -f -q" ;;
+        *)     return 0 ;;
+    esac
+    find ${PKGD} -type f -name '*.ko' -not -path '*/.debug/*' -exec $compress {} +
 }
 
 python split_kernel_module_packages () {
